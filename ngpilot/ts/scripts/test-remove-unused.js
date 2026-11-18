@@ -47,7 +47,24 @@ export class AbxIconComponent {
   assert.ok(!("error" in removed));
   assert.ok(!removed.source.includes("colorAlias"));
   assert.ok(removed.source.includes("isCustomIcon"));
-  console.log("OK: parse/remove @Input/@Output members");
+
+  const withUsages = `
+@Component({ selector: 'abx-icon' })
+export class AbxIconComponent {
+  @Input() size: string;
+  setFrom(icon: any) {
+    this.size = icon.size;
+    this.name = icon.name;
+  }
+}
+`;
+  const cleaned = removeIoMemberFromSource(withUsages, "input", "size", "size");
+  assert.ok(!("error" in cleaned));
+  assert.ok(!cleaned.source.includes("@Input() size"));
+  assert.ok(!cleaned.source.includes("this.size"));
+  assert.ok(cleaned.source.includes("this.name = icon.name"));
+  assert.ok(cleaned.usagesChanged >= 1);
+  console.log("OK: parse/remove @Input/@Output members + this. cleanup");
 }
 
 function testHelp() {
@@ -121,8 +138,12 @@ function testFormatLogAndSummary() {
       },
       impactJsonPath: undefined,
       impactCsvPath: undefined,
+      repositoriesFilter: ["components-base-v1"],
+      componentsFilter: ["abx-icon"],
     }
   );
+  assert.ok(text.includes("repositoriesFilter"));
+  assert.ok(text.includes("componentsFilter"));
   assert.ok(text.includes("UNUSED"));
   assert.ok(text.includes("SKIP_NC"));
   assert.ok(text.includes("quitMidRun: true"));

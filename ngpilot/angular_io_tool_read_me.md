@@ -23,14 +23,14 @@ The CLI binary is **`ngpilot`** (`ts/dist/angular_io_tool.js`). It uses **ripgre
 |---|---|---|
 | Find usage | `find` | Lists every matching binding with clickable file paths |
 | Usage report | `report` | Writes a Markdown or JSON report |
-| Rename properties | `rename` | Renames bindings in templates (dry-run by default) |
-| Remove properties | `remove` | Removes bindings from templates (dry-run by default) |
+| Rename properties | `rename` | Renames bindings in templates + defining `.ts` (dry-run by default) |
+| Remove properties | `remove` | Removes bindings from templates + defining `.ts` (dry-run by default) |
 | Remove unused APIs | `remove-unused` | Audits `@Input`/`@Output`, prompts per unused attr, removes HTML + TS |
 | Fix I/O names | `fix-io-names` | Audits naming standards, prompts per violation, renames HTML + TS |
 | Local commit | `commit` | Creates local commits for one or more recorded apply-runs (no push/PR) |
 | Impact tracking | (on `--apply`) | Appends per-binding rows to centralized JSON + CSV logs |
 
-**Scope:** `find` / `report` / `rename` / `remove` are HTML templates only. `remove-unused` and `fix-io-names` also best-effort update `@Input`/`@Output` members in the defining component `.ts`.
+**Scope:** `find` / `report` are HTML templates only. `rename` / `remove` / `remove-unused` / `fix-io-names` also best-effort update the defining component `.ts` (declaration + same-file `this.` usages) on apply. Change-runs record **HTML + TS** so `commit` includes both.
 
 **Matching rule:** only real attribute / binding **names** are matched — not the same text inside quoted values (e.g. `[abcd]="obj.isCustomIcon"` or `*ngIf="... == 'table'"` are ignored when searching for `isCustomIcon` / `table`).
 
@@ -294,15 +294,30 @@ ngpilot remove --selector abx-icon --inputs isUtilityIcon --roots D:\angular-rep
 
 ### `remove-unused`
 
-Audits decorator `@Input` / `@Output` APIs on every `@Component` under roots (signals out of scope).
+Audits decorator `@Input` / `@Output` APIs on `@Component`s under roots (signals out of scope).
 
 1. Resolve selector (literal / same-file const); **prompt inline** if unknown (Enter = skip component)  
 2. Parse inputs/outputs (aliases + setters); **prompt inline** if a name can’t be parsed (Enter = skip attribute)  
-3. One batched HTML find per component for all of its public API names  
+3. One batched HTML find per component for all of its public API names (**always across all `--roots`**)  
 4. Write a detailed log (`logs/remove-unused-<timestamp>.log` or `--log`) with per-attribute occurrence counts — **not** dumped to the CLI  
 5. For each attribute with **0** HTML hits → prompt with repo, class name, selector, attribute, defining file  
-6. On **Yes**: HTML `remove --apply` + best-effort TS member delete (warn & continue if TS delete fails)  
+6. On **Yes**: HTML remove + best-effort TS delete (declaration + safe `this.prop = …` / `this.prop.emit(…)` statements; warn on complex usages)  
 7. End (or **Q** quit) writes the detail log and prints hashes, affected repos, log/impact paths, and counts
+
+**Audit filters** (optional): limit which *defining* repos/selectors are checked. HTML usage search still uses full `--roots`.
+
+| Flag | Values | Match |
+|---|---|---|
+| `--repositories` | Repo folder basenames | Exact, case-insensitive |
+| `--components` | Selectors (`abx-icon`) | Exact, case-insensitive; `<>` stripped |
+
+List formats: comma, semicolon, spaces, or `["a","b"]`.
+
+```powershell
+ngpilot remove-unused --roots D:\angular-repos
+ngpilot remove-unused --repositories components-base-v1,components-layout-designer-v1 --components abx-icon,abx-table
+ngpilot remove-unused --log D:\ngpilot-data\unused-run.log
+```
 
 Unused-attribute controls (shown once at start; prompt `[Y/n/nc/nr/q]`):
 
@@ -313,11 +328,6 @@ Unused-attribute controls (shown once at start; prompt `[Y/n/nc/nr/q]`):
 | `NC` | Skip remaining unused attributes on **this component** |
 | `NR` | Skip remaining unused attributes in **this repository** |
 | `Q` | Quit early (still writes log + prints the same end summary) |
-
-```powershell
-ngpilot remove-unused --roots D:\angular-repos
-ngpilot remove-unused --log D:\ngpilot-data\unused-run.log
-```
 
 ### `fix-io-names`
 
@@ -339,8 +349,10 @@ Workflow:
 
 1. Resolve selector / parse members (same inline prompts as `remove-unused`)  
 2. For each naming violation → prompt with repo, class, selector, attribute, rules, suggested name, defining file  
-3. On **Yes**: confirm/edit suggested name (re-prompt on collision or invalid identifier) → HTML rename across roots + best-effort TS rename (alias/property; warn & continue if TS fails)  
+3. On **Yes**: confirm/edit suggested name (re-prompt on collision or invalid identifier) → HTML rename across **all roots** + best-effort TS rename (alias/property + `this.` references; warn & continue if TS fails)  
 4. End (or **Q**) writes `logs/fix-io-names-<timestamp>.log` and prints hashes, affected repos, log/impact paths, and counts
+
+Same optional **`--repositories` / `--components`** audit filters as `remove-unused` (HTML search still full roots).
 
 Controls (shown once; prompt `[Y/n/nc/nr/q]`):
 
@@ -354,6 +366,7 @@ Controls (shown once; prompt `[Y/n/nc/nr/q]`):
 
 ```powershell
 ngpilot fix-io-names --roots D:\angular-repos
+ngpilot fix-io-names --repositories components-base-v1 --components abx-icon
 ngpilot fix-io-names --name-dict D:\path\my-words.txt --log D:\ngpilot-data\fix-io.log
 ```
 
@@ -385,8 +398,8 @@ ngpilot rename -i
 | `find` | selector → inputs → outputs → roots (if unset) → logs/runs dirs (if unset) → confirm |
 | `report` | selector → inputs → outputs → format → output → roots → logs/runs → confirm |
 | `rename` | selector → rename pairs → roots → apply? → logs/runs/impact (if unset) → confirm |
-| `remove-unused` | roots → logs/runs/impact (if unset) → confirm → inline selector/attr prompts → per-unused delete? (default No) |
-| `fix-io-names` | roots → logs/runs/impact (if unset) → optional name-dict → confirm → inline prompts → per-violation rename? (default No) |
+| `remove-unused` | roots → repositories (Enter=all) → components (Enter=all) → logs/runs/impact → confirm → per-unused delete? |
+| `fix-io-names` | roots → repositories → components → logs/runs/impact → optional name-dict → confirm → per-violation rename? |
 | `remove` | selector → inputs/outputs → roots → apply? → logs/runs/impact (if unset) → confirm |
 | `commit` | hash → branch-name → target-branch → title → body → confirm |
 
@@ -508,13 +521,13 @@ After a **successful** local commit, ngpilot returns to your previous branch and
 <a id="limitations"></a>
 ## Limitations
 
-- `find` / `report` / `rename` / `remove` do not modify `.ts` component class files (except `remove-unused` / `fix-io-names`, which best-effort update `@Input`/`@Output` members)
+- `find` / `report` do not modify `.ts` files
+- `rename` / `remove` / `remove-unused` / `fix-io-names` best-effort update defining `.ts` (complex `this.` usages are warned, not auto-rewritten on remove)
 - Does not rename the component selector itself
 - Does not push remotes or open pull requests
 - Impact `component-affected` does not resolve selectors imported from other files
-- `remove-unused` / `fix-io-names` do not parse Angular signal `input()` / `output()` APIs yet
-
-After renaming template bindings with `rename` alone, update the component TypeScript definitions separately if those API names are changing too (`fix-io-names` updates both).
+- Signal `input()` / `output()` APIs are out of scope
+- `--repositories` / `--components` apply only to `remove-unused` / `fix-io-names` audit scope (not HTML search roots)
 
 ---
 
@@ -526,8 +539,8 @@ ngpilot find   --selector SEL [--inputs ...] [--outputs ...] [--roots ...]
 ngpilot report --selector SEL [--format markdown|json] [-o FILE] [--roots ...]
 ngpilot rename --selector SEL --rename old=new[,...] [--apply] [--impact-log PATH] [--roots ...]
 ngpilot remove --selector SEL (--inputs ... | --outputs ...) [--apply] [--impact-log PATH] [--roots ...]
-ngpilot remove-unused [--roots ...] [--impact-log PATH] [--log FILE]
-ngpilot fix-io-names  [--roots ...] [--impact-log PATH] [--name-dict FILE] [--log FILE]
+ngpilot remove-unused [--roots ...] [--repositories NAMES...] [--components SEL...] [--impact-log PATH] [--log FILE]
+ngpilot fix-io-names  [--roots ...] [--repositories NAMES...] [--components SEL...] [--name-dict FILE] [--log FILE]
 ngpilot commit [HASH ...] --branch-name NAME --target-branch BASE --title TEXT [--body TEXT]
 
 Shared: [--logs-dir DIR] [--runs-dir DIR] [--log FILE] [--no-log] [-i]
@@ -542,4 +555,4 @@ cd d:\Tools\ngpilot\ts
 npm test
 ```
 
-Runs local-commit, impact/config, remove-unused, and fix-io-names tests.
+Runs local-commit, impact/config, remove-unused, fix-io-names, and audit-filter/TS change-run tests.

@@ -79,14 +79,23 @@ export class AbxIconComponent {
   assert.ok(renamedFlat.source.includes("@Input() validChange"));
   assert.ok(!renamedFlat.source.includes("@Input() validchange"));
 
-  const renamedOut = renameIoMemberInSource(source, {
+  const withEmit = `
+@Component({ selector: 'abx-icon' })
+export class AbxIconComponent {
+  @Output() onvalidchange = new EventEmitter();
+  fire() { this.onvalidchange.emit(); }
+}
+`;
+  const renamedOut = renameIoMemberInSource(withEmit, {
     kind: "output",
-    publicName: "onClick",
-    propertyName: "onClick",
-    newPublicName: "click",
+    publicName: "onvalidchange",
+    propertyName: "onvalidchange",
+    newPublicName: "validChange",
   });
   assert.ok(!("error" in renamedOut));
-  assert.ok(renamedOut.source.includes("@Output() click"));
+  assert.ok(renamedOut.source.includes("@Output() validChange"));
+  assert.ok(renamedOut.source.includes("this.validChange.emit()"));
+  assert.ok(!renamedOut.source.includes("this.onvalidchange"));
 
   const renamedAlias = renameIoMemberInSource(source, {
     kind: "input",
@@ -194,6 +203,8 @@ function testFormatLogAndSummary() {
       impactJsonPath: undefined,
       impactCsvPath: undefined,
       nameDictFiles: [],
+      repositoriesFilter: [],
+      componentsFilter: ["abx-icon"],
     }
   );
   assert.ok(text.includes("VIOLATION") || text.includes("onClick"));

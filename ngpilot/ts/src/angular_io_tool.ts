@@ -36,6 +36,15 @@ import {
   USER_CONFIG_HINT,
 } from "./paths";
 import {
+  parseComponentSelectorList,
+  parseRepositoryList,
+} from "./audit_filters";
+import {
+  applyIoMemberRemoval,
+  applyIoMemberRename,
+  findComponentsBySelector,
+} from "./component_io";
+import {
   printFixIoNamesSummary,
   runFixIoNames,
 } from "./fix_io_names";
@@ -49,6 +58,7 @@ import {
   saveChangeRun,
   setRunsDir,
 } from "./runs";
+import { recordTsSnapshotsInChangeRun } from "./ts_change_run";
 import { loadUserConfig } from "./user_config";
 
 // ---------------------------------------------------------------------------
@@ -119,6 +129,10 @@ interface CommandOptions {
   logsDir?: string;
   runsDir?: string;
   nameDict?: string;
+  /** Audit filter: repo basenames (remove-unused / fix-io-names). */
+  repositories?: string[];
+  /** Audit filter: selectors (remove-unused / fix-io-names). */
+  components?: string[];
   // commit-only
   commitHash?: string;
   /** One or more change-run hashes (multi-hash commit). */
@@ -346,31 +360,194 @@ function nameVariants(name: string): string[] {
 }
 
 function parseNameList(values: string[] | undefined | null): string[] {
-  if (!values || values.length === 0) {
-    return [];
+  return parseComponentSelectorList(values);
+}
+
+/**
+ * Best-effort update defining component .ts files for rename/remove, and fold
+ * those snapshots into the change-run so `commit` includes them.
+ */
+function applyDefiningComponentTsEdits(args: {
+  command: "rename" | "remove";
+  selector: string;
+  roots: string[];
+  renameMap?: Record<string, string>;
+  inputs?: string[];
+  outputs?: string[];
+  existingHash?: string;
+}): { runHash?: string; tsFiles: string[]; warnings: string[] } {
+  const components = findComponentsBySelector(
+    args.roots,
+    args.selector,
+    SKIP_DIR_NAMES
+  );
+  if (!components.length) {
+    console.log(
+      yellow(
+        `Warning: no defining @Component .ts found for <${args.selector}> under roots — TypeScript not updated.`
+      )
+    );
+    return { runHash: args.existingHash, tsFiles: [], warnings: [] };
   }
-  const names: string[] = [];
-  for (const value of values) {
-    let text = value.trim();
-    if (text.startsWith("[") && text.endsWith("]")) {
-      text = text.slice(1, -1);
-    }
-    for (const part of text.split(/[,\s]+/)) {
-      const cleaned = part.trim().replace(/^\[|\]$/g, "");
-      if (cleaned) {
-        names.push(cleaned);
+
+  const snapshots: Array<{ filePath: string; before: string; after: string }> =
+    [];
+  const warnings: string[] = [];
+  const tsFiles: string[] = [];
+
+  const renameEntries = Object.entries(args.renameMap || {});
+  const removeInputs = args.inputs || [];
+  const removeOutputs = args.outputs || [];
+
+  for (const parsed of components) {
+    if (args.command === "rename") {
+      for (const [from, to] of renameEntries) {
+        const member = parsed.members.find((m) => m.publicName === from);
+        if (!member) {
+          continue;
+        }
+        const newPropertyName =
+          member.propertyName === member.publicName ? to : member.propertyName;
+        const result = applyIoMemberRename(parsed.filePath, {
+          kind: member.kind,
+          publicName: member.publicName,
+          propertyName: member.propertyName,
+          newPublicName: to,
+          newPropertyName,
+        });
+        if (!result.ok) {
+          warnings.push(
+            `${parsed.filePath}: rename ${from}→${to} failed: ${result.error}`
+          );
+          continue;
+        }
+        for (const w of result.warnings) {
+          warnings.push(`${parsed.filePath}: ${w}`);
+        }
+        if (result.before !== result.after) {
+          const existing = snapshots.find(
+            (s) =>
+              path.resolve(s.filePath).toLowerCase() ===
+              path.resolve(parsed.filePath).toLowerCase()
+          );
+          if (existing) {
+            existing.after = result.after;
+          } else {
+            snapshots.push({
+              filePath: parsed.filePath,
+              before: result.before,
+              after: result.after,
+            });
+            tsFiles.push(parsed.filePath);
+          }
+          // Refresh members for subsequent renames in same file
+          parsed.members = parsed.members.map((m) =>
+            m.publicName === from
+              ? { ...m, publicName: to, propertyName: newPropertyName }
+              : m
+          );
+        }
+      }
+    } else {
+      const jobs: Array<{ kind: "input" | "output"; name: string }> = [
+        ...removeInputs.map((name) => ({ kind: "input" as const, name })),
+        ...removeOutputs.map((name) => ({ kind: "output" as const, name })),
+      ];
+      // Re-read file between removals so offsets stay valid
+      for (const job of jobs) {
+        const member = parsed.members.find(
+          (m) => m.kind === job.kind && m.publicName === job.name
+        );
+        if (!member) {
+          // Try either kind if user put name only in one list
+          const any = parsed.members.find((m) => m.publicName === job.name);
+          if (!any) {
+            continue;
+          }
+        }
+        const target =
+          parsed.members.find(
+            (m) => m.kind === job.kind && m.publicName === job.name
+          ) || parsed.members.find((m) => m.publicName === job.name);
+        if (!target) {
+          continue;
+        }
+        const result = applyIoMemberRemoval(
+          parsed.filePath,
+          target.kind,
+          target.publicName,
+          target.propertyName
+        );
+        if (!result.ok) {
+          warnings.push(
+            `${parsed.filePath}: remove ${job.name} failed: ${result.error}`
+          );
+          continue;
+        }
+        for (const w of result.warnings) {
+          warnings.push(`${parsed.filePath}: ${w}`);
+        }
+        if (result.before !== result.after) {
+          // Merge multiple edits to same file into one before/after chain
+          const existing = snapshots.find(
+            (s) =>
+              path.resolve(s.filePath).toLowerCase() ===
+              path.resolve(parsed.filePath).toLowerCase()
+          );
+          if (existing) {
+            existing.after = result.after;
+          } else {
+            snapshots.push({
+              filePath: parsed.filePath,
+              before: result.before,
+              after: result.after,
+            });
+            tsFiles.push(parsed.filePath);
+          }
+          parsed.members = parsed.members.filter(
+            (m) =>
+              !(
+                m.kind === target.kind &&
+                m.publicName === target.publicName &&
+                m.propertyName === target.propertyName
+              )
+          );
+        }
       }
     }
   }
-  const seen = new Set<string>();
-  const ordered: string[] = [];
-  for (const name of names) {
-    if (!seen.has(name)) {
-      seen.add(name);
-      ordered.push(name);
+
+  for (const w of warnings) {
+    console.log(yellow(`  Warning: ${w}`));
+  }
+  if (tsFiles.length) {
+    console.log(
+      green(
+        `Updated ${tsFiles.length} defining component TypeScript file(s).`
+      )
+    );
+    for (const f of [...new Set(tsFiles)]) {
+      console.log(dim(`  ${f}`));
     }
   }
-  return ordered;
+
+  const runHash = recordTsSnapshotsInChangeRun(snapshots, {
+    existingHash: args.existingHash,
+    command: args.command,
+    selector: args.selector,
+    roots: args.roots,
+    inputs:
+      args.command === "rename"
+        ? Object.keys(args.renameMap || {})
+        : args.inputs || [],
+    outputs:
+      args.command === "rename"
+        ? Object.keys(args.renameMap || {})
+        : args.outputs || [],
+    renameMap: args.renameMap,
+  });
+
+  return { runHash, tsFiles: [...new Set(tsFiles)], warnings };
 }
 
 function parseRenameMap(values: string[] | undefined | null): Record<string, string> {
@@ -2115,6 +2292,39 @@ async function interactiveCommit(
   return opts;
 }
 
+async function promptAuditFilters(
+  rl: readline.Interface,
+  partial: Partial<CommandOptions>
+): Promise<{ repositories: string[]; components: string[] }> {
+  let repositories = partial.repositories || [];
+  let components = partial.components || [];
+  if (!repositories.length) {
+    const raw = await promptText(
+      rl,
+      "Repositories to check (basenames; Enter = all)",
+      { required: false, exitOnQuit: false }
+    );
+    if (raw.toLowerCase() === "q") {
+      console.log("Cancelled.");
+      process.exit(130);
+    }
+    repositories = parseRepositoryList(raw ? [raw] : []);
+  }
+  if (!components.length) {
+    const raw = await promptText(
+      rl,
+      "Components / selectors (Enter = all)",
+      { required: false, exitOnQuit: false }
+    );
+    if (raw.toLowerCase() === "q") {
+      console.log("Cancelled.");
+      process.exit(130);
+    }
+    components = parseComponentSelectorList(raw ? [raw] : []);
+  }
+  return { repositories, components };
+}
+
 async function interactiveRemoveUnused(
   rl: readline.Interface,
   partial: Partial<CommandOptions>
@@ -2125,7 +2335,13 @@ async function interactiveRemoveUnused(
       "Scans @Component @Input/@Output APIs, finds unused HTML bindings, and prompts before each deletion."
     )
   );
+  console.log(
+    dim(
+      "Optional filters limit which defining repos/selectors are audited; HTML search still uses all roots."
+    )
+  );
   const roots = await promptRoots(rl, partial.roots || []);
+  const filters = await promptAuditFilters(rl, partial);
   const paths = await ensurePersistentPaths(rl, partial, { needImpact: true });
   const opts: CommandOptions = {
     command: "remove-unused",
@@ -2139,12 +2355,24 @@ async function interactiveRemoveUnused(
     impactLog: paths.impactLog || partial.impactLog,
     logsDir: paths.logsDir || partial.logsDir,
     runsDir: paths.runsDir || partial.runsDir,
+    repositories: filters.repositories,
+    components: filters.components,
   };
   console.log();
   console.log(bold("About to run:"));
-  console.log(`  command:  remove-unused`);
+  console.log(`  command:       remove-unused`);
   console.log(
-    `  roots:    ${opts.roots.length ? opts.roots.join("; ") : "(cwd)"}`
+    `  roots:         ${opts.roots.length ? opts.roots.join("; ") : "(cwd)"}`
+  );
+  console.log(
+    `  repositories:  ${
+      filters.repositories.length ? filters.repositories.join(", ") : "(all)"
+    }`
+  );
+  console.log(
+    `  components:    ${
+      filters.components.length ? filters.components.join(", ") : "(all)"
+    }`
   );
   console.log();
   if (!(await promptYesNo(rl, "Proceed?", true))) {
@@ -2164,7 +2392,13 @@ async function interactiveFixIoNames(
       "Scans @Component @Input/@Output names for standards (no output 'on' prefix; camelCase), prompts before each rename."
     )
   );
+  console.log(
+    dim(
+      "Optional filters limit which defining repos/selectors are audited; HTML search still uses all roots."
+    )
+  );
   const roots = await promptRoots(rl, partial.roots || []);
+  const filters = await promptAuditFilters(rl, partial);
   const paths = await ensurePersistentPaths(rl, partial, { needImpact: true });
   let nameDict = partial.nameDict;
   if (!nameDict && !process.env.NGPILOT_NAME_DICT?.trim()) {
@@ -2194,15 +2428,27 @@ async function interactiveFixIoNames(
     logsDir: paths.logsDir || partial.logsDir,
     runsDir: paths.runsDir || partial.runsDir,
     nameDict,
+    repositories: filters.repositories,
+    components: filters.components,
   };
   console.log();
   console.log(bold("About to run:"));
-  console.log(`  command:   fix-io-names`);
+  console.log(`  command:       fix-io-names`);
   console.log(
-    `  roots:     ${opts.roots.length ? opts.roots.join("; ") : "(cwd)"}`
+    `  roots:         ${opts.roots.length ? opts.roots.join("; ") : "(cwd)"}`
   );
   console.log(
-    `  name-dict: ${
+    `  repositories:  ${
+      filters.repositories.length ? filters.repositories.join(", ") : "(all)"
+    }`
+  );
+  console.log(
+    `  components:    ${
+      filters.components.length ? filters.components.join(", ") : "(all)"
+    }`
+  );
+  console.log(
+    `  name-dict:     ${
       nameDict ||
       process.env.NGPILOT_NAME_DICT?.trim() ||
       "(built-in)"
@@ -2243,6 +2489,8 @@ async function maybePrompt(
       logsDir: partial.logsDir,
       runsDir: partial.runsDir,
       nameDict: partial.nameDict,
+      repositories: partial.repositories,
+      components: partial.components,
       commitHash: partial.commitHash,
       commitHashes: partial.commitHashes,
       branchName: partial.branchName,
@@ -2436,6 +2684,8 @@ async function executeRemoveUnused(
   try {
     const summary = await runRemoveUnused(roots, {
       skipDirNames: SKIP_DIR_NAMES,
+      repositories: opts.repositories,
+      components: opts.components,
       collectUsages: (selector, searchRoots, inputs, outputs) =>
         collectUsages(selector, searchRoots, inputs, outputs),
       removeHtmlApply: async ({
@@ -2524,6 +2774,8 @@ async function executeFixIoNames(
     const summary = await runFixIoNames(roots, {
       skipDirNames: SKIP_DIR_NAMES,
       nameDictFiles: opts.nameDict ? [opts.nameDict] : [],
+      repositories: opts.repositories,
+      components: opts.components,
       renameHtmlApply: async ({
         selector,
         roots: searchRoots,
@@ -2711,6 +2963,32 @@ async function runCommand(opts: CommandOptions): Promise<void> {
     summaryFiles = result.files;
     runHash = result.runHash;
 
+    if (opts.apply) {
+      const tsEdit = applyDefiningComponentTsEdits({
+        command: "rename",
+        selector,
+        roots,
+        renameMap,
+        existingHash: runHash,
+      });
+      runHash = tsEdit.runHash || runHash;
+      summaryFiles = [...new Set([...summaryFiles, ...tsEdit.tsFiles])];
+      for (const repo of tsEdit.tsFiles.map((f) => repoLabelFor(f, roots))) {
+        if (!summaryRepos.includes(repo)) {
+          summaryRepos.push(repo);
+        }
+      }
+    } else {
+      const comps = findComponentsBySelector(roots, selector, SKIP_DIR_NAMES);
+      if (comps.length) {
+        console.log(
+          dim(
+            `Dry run: would also update ${comps.length} defining .ts file(s) (declaration + this. references).`
+          )
+        );
+      }
+    }
+
     const logPath = resolveLogPath(opts);
     writeRunLog(
       opts,
@@ -2731,7 +3009,14 @@ async function runCommand(opts: CommandOptions): Promise<void> {
           keys.map((k) => `${k} → ${renameMap[k]}`).join(", ")
       );
       console.log(bold(`Selector: <${selector}>\n`));
-      await applyPlans(plans2, true, runMeta);
+      const applied = await applyPlans(plans2, true, runMeta);
+      applyDefiningComponentTsEdits({
+        command: "rename",
+        selector,
+        roots,
+        renameMap,
+        existingHash: applied.runHash,
+      });
     });
     return;
   }
@@ -2790,10 +3075,45 @@ async function runCommand(opts: CommandOptions): Promise<void> {
     summaryFiles = result.files;
     runHash = result.runHash;
 
+    if (opts.apply) {
+      const tsEdit = applyDefiningComponentTsEdits({
+        command: "remove",
+        selector,
+        roots,
+        inputs: inputNames,
+        outputs: outputNames,
+        existingHash: runHash,
+      });
+      runHash = tsEdit.runHash || runHash;
+      summaryFiles = [...new Set([...summaryFiles, ...tsEdit.tsFiles])];
+      for (const repo of tsEdit.tsFiles.map((f) => repoLabelFor(f, roots))) {
+        if (!summaryRepos.includes(repo)) {
+          summaryRepos.push(repo);
+        }
+      }
+    } else {
+      const comps = findComponentsBySelector(roots, selector, SKIP_DIR_NAMES);
+      if (comps.length) {
+        console.log(
+          dim(
+            `Dry run: would also update ${comps.length} defining .ts file(s) (declaration + safe this. statements).`
+          )
+        );
+      }
+    }
+
     await offerApplyAfterDryRun(opts, async () => {
       console.log(bold("Remove plan: ") + targets.join("; "));
       console.log(bold(`Selector: <${selector}>\n`));
-      await applyPlans(plans, true, runMeta);
+      const applied = await applyPlans(plans, true, runMeta);
+      applyDefiningComponentTsEdits({
+        command: "remove",
+        selector,
+        roots,
+        inputs: inputNames,
+        outputs: outputNames,
+        existingHash: applied.runHash,
+      });
     });
   }
 
@@ -2974,8 +3294,9 @@ function buildProgram(): {
       .description(
         [
           "Rename input/output bindings in HTML templates (dry-run by default).",
-          "With --apply: writes files, records a change-run hash, and appends",
-          "one impact row per binding change to the JSON+CSV impact log.",
+          "With --apply: also best-effort updates defining component .ts",
+          "(declaration + this. references), records HTML+TS in the change-run,",
+          "and appends impact rows.",
         ].join(" ")
       )
       .option("--selector <name>", "Component selector, e.g. abx-icon")
@@ -2993,8 +3314,9 @@ function buildProgram(): {
       .description(
         [
           "Remove input/output bindings from HTML templates (dry-run by default).",
-          "With --apply: writes files, records a change-run hash, and appends",
-          "one impact row per binding change to the JSON+CSV impact log.",
+          "With --apply: also best-effort updates defining component .ts",
+          "(declaration + safe this. statements), records HTML+TS in the change-run,",
+          "and appends impact rows.",
         ].join(" ")
       )
       .option("--selector <name>", "Component selector, e.g. abx-icon")
@@ -3008,6 +3330,17 @@ function buildProgram(): {
       .addHelpText("after", `\n${CONFIG_HELP}\n`)
   );
 
+  const AUDIT_FILTER_HELP = `
+Audit filters (remove-unused / fix-io-names):
+  --repositories  Repo folder basenames to audit (exact, case-insensitive).
+                  HTML usage search still spans all --roots.
+  --components    Component selectors to audit (same formats as --inputs lists).
+  Lists accept: comma, semicolon, spaces, or ["a","b"].
+  Examples:
+    --repositories components-base-v1,components-layout-designer-v1
+    --components abx-icon abx-table
+`.trim();
+
   const removeUnusedCmd = addSharedOptions(
     program
       .command("remove-unused")
@@ -3015,14 +3348,24 @@ function buildProgram(): {
         [
           "Scan @Component @Input/@Output APIs under roots, find unused HTML bindings,",
           "prompt per unused attribute (default No), and on Yes remove templates (--apply)",
-          "plus best-effort TypeScript member deletion. Writes a detailed remove-unused log.",
+          "plus best-effort TypeScript member deletion (including safe this. statements).",
+          "Optional --repositories / --components limit which defining APIs are audited;",
+          "HTML search still uses all roots.",
         ].join(" ")
       )
       .option(
         "--impact-log <path>",
         "Impact log .csv/.json path (sibling pair maintained; overrides NGPILOT_IMPACT_LOG; saved to user config)"
       )
-      .addHelpText("after", `\n${CONFIG_HELP}\n`)
+      .option(
+        "--repositories <names...>",
+        "Repo basenames to audit (exact match). Enter/omit = all. HTML search still uses all roots."
+      )
+      .option(
+        "--components <names...>",
+        "Component selectors to audit. Enter/omit = all."
+      )
+      .addHelpText("after", `\n${AUDIT_FILTER_HELP}\n\n${CONFIG_HELP}\n`)
   );
   removeUnusedCmd.action((options: Record<string, unknown>) => {
     const roots = [
@@ -3058,6 +3401,12 @@ function buildProgram(): {
         typeof options.runsDir === "string"
           ? (options.runsDir as string)
           : undefined,
+      repositories: parseRepositoryList(
+        (options.repositories as string[]) || []
+      ),
+      components: parseComponentSelectorList(
+        (options.components as string[]) || []
+      ),
     };
   });
 
@@ -3077,6 +3426,8 @@ Name dictionary:
         [
           "Find @Input/@Output names that violate standards (Outputs must not start with 'on';",
           "names must be camelCase) and interactively rename HTML usages + TypeScript members.",
+          "Optional --repositories / --components limit which defining APIs are audited;",
+          "HTML search still uses all roots.",
         ].join(" ")
       )
       .option(
@@ -3087,7 +3438,18 @@ Name dictionary:
         "--name-dict <path>",
         "Extra word list for camelCase segmentation (one word per line; # comments OK). Also: NGPILOT_NAME_DICT"
       )
-      .addHelpText("after", `\n${FIX_IO_HELP}\n\n${CONFIG_HELP}\n`)
+      .option(
+        "--repositories <names...>",
+        "Repo basenames to audit (exact match). Enter/omit = all. HTML search still uses all roots."
+      )
+      .option(
+        "--components <names...>",
+        "Component selectors to audit. Enter/omit = all."
+      )
+      .addHelpText(
+        "after",
+        `\n${FIX_IO_HELP}\n\n${AUDIT_FILTER_HELP}\n\n${CONFIG_HELP}\n`
+      )
   );
   fixIoCmd.action((options: Record<string, unknown>) => {
     const roots = [
@@ -3127,6 +3489,12 @@ Name dictionary:
         typeof options.nameDict === "string"
           ? (options.nameDict as string)
           : undefined,
+      repositories: parseRepositoryList(
+        (options.repositories as string[]) || []
+      ),
+      components: parseComponentSelectorList(
+        (options.components as string[]) || []
+      ),
     };
   });
 

@@ -1,6 +1,11 @@
 import * as fs from "fs";
 import * as path from "path";
 import {
+  matchesComponentFilter,
+  matchesRepositoryFilter,
+  resolveRepositoryFilter,
+} from "./audit_filters";
+import {
   applyIoMemberRename,
   hasIoNameCollision,
   IoKind,
@@ -18,6 +23,7 @@ import {
 } from "./naming_rules";
 import { ensureDir, resolveImpactLogPaths, resolveLogsDir } from "./paths";
 import { getChangeRunPath } from "./runs";
+import { recordTsSnapshotsInChangeRun } from "./ts_change_run";
 
 export type FixIoDecision = "yes" | "no" | "nc" | "nr" | "q";
 
@@ -94,11 +100,17 @@ export interface FixIoNamesSummary {
   impactCsvPath?: string;
   transcriptLogPath?: string;
   nameDictFiles: string[];
+  repositoriesFilter: string[];
+  componentsFilter: string[];
 }
 
 export interface FixIoNamesDeps {
   skipDirNames: Set<string>;
   nameDictFiles?: string[];
+  /** Repo basenames to audit (exact, case-insensitive). Empty = all. */
+  repositories?: string[];
+  /** Selectors to audit. Empty = all. */
+  components?: string[];
   renameHtmlApply: (args: {
     selector: string;
     roots: string[];
@@ -147,6 +159,20 @@ export function formatFixIoNamesLog(
   const lines: string[] = [];
   lines.push("ngpilot fix-io-names report");
   lines.push(`generatedAt: ${new Date().toISOString()}`);
+  lines.push(
+    `repositoriesFilter: ${
+      summary.repositoriesFilter?.length
+        ? summary.repositoriesFilter.join(", ")
+        : "(all)"
+    }`
+  );
+  lines.push(
+    `componentsFilter: ${
+      summary.componentsFilter?.length
+        ? summary.componentsFilter.join(", ")
+        : "(all)"
+    }`
+  );
   lines.push(`quitMidRun: ${summary.quitMidRun}`);
   lines.push(
     `stoppedAt: ${summary.stoppedAt.timestamp}` +
@@ -442,14 +468,14 @@ export async function runFixIoNames(
   const tsFiles = listTsFilesUnderRoots(roots, deps.skipDirNames);
   progress(`Scanning ${tsFiles.length} TypeScript file(s) for @Component…`);
 
-  const parsedFiles: ParsedComponentFile[] = [];
+  const allParsed: ParsedComponentFile[] = [];
   for (const file of tsFiles) {
     const parsed = parseComponentFile(file, roots);
     if (parsed) {
-      parsedFiles.push(parsed);
+      allParsed.push(parsed);
     }
   }
-  parsedFiles.sort((a, b) => {
+  allParsed.sort((a, b) => {
     const repoCmp = a.repoName
       .toLowerCase()
       .localeCompare(b.repoName.toLowerCase());
@@ -458,6 +484,48 @@ export async function runFixIoNames(
     }
     return a.filePath.toLowerCase().localeCompare(b.filePath.toLowerCase());
   });
+
+  const discoveredRepos = [
+    ...new Set(allParsed.map((p) => p.repoName)),
+  ].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  const repoResolve = resolveRepositoryFilter(
+    deps.repositories || [],
+    discoveredRepos
+  );
+  if (repoResolve.missing.length) {
+    throw new Error(
+      `Unknown repository filter(s): ${repoResolve.missing.join(", ")}. ` +
+        `Known under roots: ${discoveredRepos.join(", ") || "(none)"}`
+    );
+  }
+  const repositoriesFilter = repoResolve.resolved;
+  const componentsFilter = deps.components || [];
+
+  if (repositoriesFilter.length) {
+    progress(
+      `Repository filter: ${repositoriesFilter.join(", ")} (HTML search still uses all roots)`
+    );
+  }
+  if (componentsFilter.length) {
+    progress(
+      `Component filter: ${componentsFilter.join(", ")} (selectors)`
+    );
+  }
+
+  const parsedFiles = allParsed.filter(
+    (p) =>
+      matchesRepositoryFilter(p.repoName, repositoriesFilter) &&
+      matchesComponentFilter(p.selector, componentsFilter)
+  );
+
+  if (
+    (repositoriesFilter.length || componentsFilter.length) &&
+    !parsedFiles.length
+  ) {
+    throw new Error(
+      "No @Component files matched the repository/component filters under the given roots."
+    );
+  }
 
   let currentRepo = "";
   let skipRestOfRepo = false;
@@ -766,6 +834,38 @@ export async function runFixIoNames(
         console.log(`    File:       ${parsed.filePath}`);
         console.log(`    Error:      ${tsResult.error}`);
       } else {
+        for (const w of tsResult.warnings) {
+          console.log(`  Warning: ${w}`);
+        }
+        const recorded = recordTsSnapshotsInChangeRun(
+          [
+            {
+              filePath: parsed.filePath,
+              before: tsResult.before,
+              after: tsResult.after,
+            },
+          ],
+          {
+            existingHash: hash,
+            command: "rename",
+            selector,
+            roots,
+            inputs: [member.publicName],
+            outputs: [member.publicName],
+            renameMap: { [member.publicName]: chosen },
+          }
+        );
+        if (recorded) {
+          hash = recorded;
+          renamedRec.changeRunHash = recorded;
+          if (!changeRunHashes.includes(recorded)) {
+            changeRunHashes.push(recorded);
+            changeRunHashInfos.push({
+              hash: recorded,
+              runFile: getChangeRunPath(recorded),
+            });
+          }
+        }
         // Update live members for further collision checks
         const live = liveMembers.get(parsed.filePath) || [];
         for (const m of live) {
@@ -825,6 +925,8 @@ export async function runFixIoNames(
     impactJsonPath,
     impactCsvPath,
     nameDictFiles: dictFiles,
+    repositoriesFilter,
+    componentsFilter,
   };
 
   const logPath = deps.log
