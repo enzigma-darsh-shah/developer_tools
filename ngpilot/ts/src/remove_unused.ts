@@ -6,7 +6,6 @@ import {
   resolveRepositoryFilter,
 } from "./audit_filters";
 import {
-  applyIoMemberRemoval,
   IoKind,
   IoMember,
   listTsFilesUnderRoots,
@@ -15,8 +14,6 @@ import {
 } from "./component_io";
 import { ensureDir, resolveImpactLogPaths, resolveLogsDir } from "./paths";
 import { getChangeRunPath } from "./runs";
-import { recordTsSnapshotsInChangeRun } from "./ts_change_run";
-
 export type UnusedDecision = "yes" | "no" | "nc" | "nr" | "q";
 
 export interface UsageHitLike {
@@ -120,7 +117,16 @@ export interface RemoveUnusedDeps {
     inputs: string[];
     outputs: string[];
     impactLog?: string;
-  }) => Promise<{ repos: string[]; runHash?: string; files: string[] }>;
+    /** Defining component; its TS edit is applied together with the HTML. */
+    component?: ParsedComponentFile;
+  }) => Promise<{
+    repos: string[];
+    runHash?: string;
+    files: string[];
+    tsChanged?: boolean;
+    tsError?: string;
+    tsWarningCount?: number;
+  }>;
   promptText: (
     message: string,
     opts?: { required?: boolean; defaultValue?: string }
@@ -743,6 +749,7 @@ export async function runRemoveUnused(
         inputs: attr.kind === "input" ? [attr.publicName] : [],
         outputs: attr.kind === "output" ? [attr.publicName] : [],
         impactLog: deps.impactLog,
+        component: parsed,
       });
       for (const repo of htmlResult.repos) {
         affectedRepos.add(repo);
@@ -760,59 +767,13 @@ export async function runRemoveUnused(
         });
       }
 
-      const tsResult = applyIoMemberRemoval(
-        parsed.filePath,
-        attr.kind,
-        attr.publicName,
-        attr.propertyName
-      );
-      let tsFailed = false;
-      let tsError: string | undefined;
-      if (!tsResult.ok) {
-        tsFailed = true;
-        tsError = tsResult.error;
-        tsRemovalWarnings += 1;
-        console.log(
-          `  Warning: HTML remove applied, but TypeScript @${
-            attr.kind === "input" ? "Input" : "Output"
-          } removal failed: ${tsResult.error}`
-        );
-        console.log(
-          "  Remove it manually in the component file if still present."
-        );
-      } else {
+      // TS edit was planned and written together with the HTML (same file
+      // list, impact rows and change run), so only the outcome is checked here.
+      const tsFailed = Boolean(htmlResult.tsError);
+      const tsError = htmlResult.tsError;
+      tsRemovalWarnings += htmlResult.tsWarningCount ?? 0;
+      if (htmlResult.tsChanged) {
         affectedRepos.add(parsed.repoName);
-        for (const w of tsResult.warnings) {
-          console.log(`  Warning: ${w}`);
-          tsRemovalWarnings += 1;
-        }
-        const recorded = recordTsSnapshotsInChangeRun(
-          [
-            {
-              filePath: parsed.filePath,
-              before: tsResult.before,
-              after: tsResult.after,
-            },
-          ],
-          {
-            existingHash: hash,
-            command: "remove",
-            selector,
-            roots,
-            inputs: attr.kind === "input" ? [attr.publicName] : [],
-            outputs: attr.kind === "output" ? [attr.publicName] : [],
-          }
-        );
-        if (recorded) {
-          hash = recorded;
-          if (!changeRunHashes.includes(recorded)) {
-            changeRunHashes.push(recorded);
-            changeRunHashInfos.push({
-              hash: recorded,
-              runFile: getChangeRunPath(recorded),
-            });
-          }
-        }
       }
 
       attr.removed = true;

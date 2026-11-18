@@ -6,7 +6,6 @@ import {
   resolveRepositoryFilter,
 } from "./audit_filters";
 import {
-  applyIoMemberRename,
   hasIoNameCollision,
   IoKind,
   IoMember,
@@ -23,8 +22,6 @@ import {
 } from "./naming_rules";
 import { ensureDir, resolveImpactLogPaths, resolveLogsDir } from "./paths";
 import { getChangeRunPath } from "./runs";
-import { recordTsSnapshotsInChangeRun } from "./ts_change_run";
-
 export type FixIoDecision = "yes" | "no" | "nc" | "nr" | "q";
 
 export interface FixIoViolationRecord {
@@ -116,7 +113,16 @@ export interface FixIoNamesDeps {
     roots: string[];
     renameMap: Record<string, string>;
     impactLog?: string;
-  }) => Promise<{ repos: string[]; runHash?: string; files: string[] }>;
+    /** Defining component; its TS edit is applied together with the HTML. */
+    component?: ParsedComponentFile;
+  }) => Promise<{
+    repos: string[];
+    runHash?: string;
+    files: string[];
+    tsChanged?: boolean;
+    tsError?: string;
+    tsWarningCount?: number;
+  }>;
   promptText: (
     message: string,
     opts?: { required?: boolean; defaultValue?: string; exitOnQuit?: boolean }
@@ -779,6 +785,7 @@ export async function runFixIoNames(
         roots,
         renameMap: { [member.publicName]: chosen },
         impactLog: deps.impactLog,
+        component: parsed,
       });
       for (const repo of htmlResult.repos) {
         affectedRepos.add(repo);
@@ -799,13 +806,10 @@ export async function runFixIoNames(
       const newPropertyName =
         member.propertyName === member.publicName ? chosen : member.propertyName;
 
-      const tsResult = applyIoMemberRename(parsed.filePath, {
-        kind: member.kind,
-        publicName: member.publicName,
-        propertyName: member.propertyName,
-        newPublicName: chosen,
-        newPropertyName,
-      });
+      // The TS rename was planned and written together with the HTML (same
+      // file list, impact rows and change run); only the outcome is handled here.
+      const tsFailed = Boolean(htmlResult.tsError);
+      const tsErrorText = htmlResult.tsError;
 
       const renamedRec: FixIoRenamedRecord = {
         repoName: parsed.repoName,
@@ -818,12 +822,12 @@ export async function runFixIoNames(
         changeRunHash: hash,
       };
 
-      if (!tsResult.ok) {
+      if (tsFailed) {
         tsRenameWarnings += 1;
         renamedRec.tsRenameFailed = true;
-        renamedRec.tsError = tsResult.error;
+        renamedRec.tsError = tsErrorText;
         vRec.tsRenameFailed = true;
-        vRec.tsError = tsResult.error;
+        vRec.tsError = tsErrorText;
         tsFailures.push(renamedRec);
         console.log(
           `  Warning: HTML rename applied, but TypeScript update failed.`
@@ -832,40 +836,8 @@ export async function runFixIoNames(
         console.log(`    Component:  ${parsed.className} <${selector}>`);
         console.log(`    Attribute:  ${member.publicName} → ${chosen}`);
         console.log(`    File:       ${parsed.filePath}`);
-        console.log(`    Error:      ${tsResult.error}`);
+        console.log(`    Error:      ${tsErrorText}`);
       } else {
-        for (const w of tsResult.warnings) {
-          console.log(`  Warning: ${w}`);
-        }
-        const recorded = recordTsSnapshotsInChangeRun(
-          [
-            {
-              filePath: parsed.filePath,
-              before: tsResult.before,
-              after: tsResult.after,
-            },
-          ],
-          {
-            existingHash: hash,
-            command: "rename",
-            selector,
-            roots,
-            inputs: [member.publicName],
-            outputs: [member.publicName],
-            renameMap: { [member.publicName]: chosen },
-          }
-        );
-        if (recorded) {
-          hash = recorded;
-          renamedRec.changeRunHash = recorded;
-          if (!changeRunHashes.includes(recorded)) {
-            changeRunHashes.push(recorded);
-            changeRunHashInfos.push({
-              hash: recorded,
-              runFile: getChangeRunPath(recorded),
-            });
-          }
-        }
         // Update live members for further collision checks
         const live = liveMembers.get(parsed.filePath) || [];
         for (const m of live) {
@@ -878,7 +850,6 @@ export async function runFixIoNames(
           }
         }
       }
-
       vRec.renamed = true;
       renamed += 1;
       renamedAttributes.push(renamedRec);

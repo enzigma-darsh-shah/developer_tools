@@ -337,10 +337,96 @@ async function testCommitWithDriftedTargetUsesReapply() {
   fs.rmSync(root, { recursive: true, force: true });
 }
 
+async function testCommitKeepsExistingBranchHistory() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aio-commit-hist-"));
+  const repo = path.join(root, "demo-repo");
+  fs.mkdirSync(repo, { recursive: true });
+  run(repo, ["init"]);
+  run(repo, ["config", "user.email", "test@example.com"]);
+  run(repo, ["config", "user.name", "Test"]);
+
+  const files = ["a.component.html", "b.component.html"].map((name) => ({
+    rel: `src/${name}`,
+    abs: path.join(repo, "src", name),
+    before: '<abx-icon [fillColor]="1"></abx-icon>\n',
+    after: '<abx-icon [foregroundColor]="1"></abx-icon>\n',
+  }));
+  for (const f of files) {
+    write(f.abs, f.before);
+  }
+  run(repo, ["add", "."]);
+  run(repo, ["commit", "-m", "initial"]);
+  run(repo, ["branch", "-M", "qa"]);
+
+  const hashes = [];
+  for (const f of files) {
+    write(f.abs, f.after);
+    const partial = {
+      createdAt: new Date().toISOString(),
+      command: "rename",
+      selector: "abx-icon",
+      renameMap: { fillColor: "foregroundColor" },
+      inputs: ["fillColor"],
+      outputs: ["fillColor"],
+      roots: [root],
+      repos: [
+        {
+          repoRoot: repo,
+          repoName: "demo-repo",
+          remoteUrl: null,
+          files: [
+            {
+              absolutePath: f.abs,
+              relativePath: f.rel,
+              before: f.before,
+              after: f.after,
+            },
+          ],
+        },
+      ],
+    };
+    const hash = generateRunHash(partial);
+    saveChangeRun({ hash, ...partial });
+    hashes.push(hash);
+    const { results } = await runCommitCommand({
+      hash,
+      branchName: "hotfix/qa/cleanup",
+      targetBranch: "qa",
+      title: `commit ${f.rel}`,
+      body: "",
+    });
+    if (results[0].error) {
+      fail(`commit failed: ${results[0].error}`);
+    }
+    // Discard the simulated apply on qa so the next run starts clean.
+    run(repo, ["checkout", "--", "."]);
+  }
+
+  const count = run(repo, [
+    "rev-list",
+    "--count",
+    "qa..hotfix/qa/cleanup",
+  ]).stdout.trim();
+  if (count !== "2") {
+    fail(`expected 2 commits on branch (history kept), got ${count}`);
+  }
+  ok("second commit on existing branch keeps earlier commits");
+
+  for (const hash of hashes) {
+    try {
+      fs.unlinkSync(path.join(getRunsDir(), `${hash}.json`));
+    } catch {
+      /* ignore */
+    }
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+}
+
 async function main() {
   testApplyToolDeltaNewlines();
   testReapplyAndMaterializeFallback();
   await testLocalCommitFromChangeRun();
+  await testCommitKeepsExistingBranchHistory();
   await testCommitWithDriftedTargetUsesReapply();
   console.log("\nAll local-commit tests passed.");
 }

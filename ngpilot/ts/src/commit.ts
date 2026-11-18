@@ -200,10 +200,23 @@ function commitOneRepo(
       { allowFail: true }
     );
     if (branchExists.status === 0) {
+      // Existing branch: keep its history and add a new commit on top.
       git(repoRoot, ["checkout", opts.branchName]);
-      git(repoRoot, ["reset", "--hard", baseRef]);
     } else {
-      git(repoRoot, ["checkout", "-B", opts.branchName, baseRef]);
+      // Not local yet: continue from the remote branch if it exists so earlier
+      // commits are preserved; otherwise start from the target branch.
+      const remoteRef = `origin/${opts.branchName}`;
+      const remoteExists = git(
+        repoRoot,
+        ["rev-parse", "--verify", remoteRef],
+        { allowFail: true }
+      );
+      git(repoRoot, [
+        "checkout",
+        "-B",
+        opts.branchName,
+        remoteExists.status === 0 ? remoteRef : baseRef,
+      ]);
     }
 
     git(repoRoot, ["reset", "HEAD"], { allowFail: true });

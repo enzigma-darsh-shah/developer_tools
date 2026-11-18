@@ -1,3 +1,4 @@
+import { spawnSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { extractSelectorFromTs } from "./component_selector";
@@ -12,6 +13,12 @@ export interface IoMember {
   /** TypeScript member name. */
   propertyName: string;
   isSetter: boolean;
+  /** True when the decorated member is a `get` accessor. */
+  isGetter?: boolean;
+  /** Inclusive start offset of the `@Input(...)`/`@Output(...)` text itself. */
+  decoratorStart?: number;
+  /** Exclusive end offset of the decorator text (after its argument list). */
+  decoratorEnd?: number;
   /** Inclusive start offset of decorator in source. */
   start: number;
   /** Exclusive end offset of the member declaration in source. */
@@ -269,11 +276,19 @@ export function parseIoMembers(source: string): IoMember[] {
       cursor = skipTrivia(source, cursor + mod[0].length);
     }
 
-    const setter = source.slice(cursor).match(/^set\b/);
+    const decoratorEnd =
+      decorStart + match[0].length + (afterAt.length - parsed.rest.length);
+
+    const setter = source.slice(cursor).match(/^set\s+(?=[A-Za-z_$])/);
+    const getter = source.slice(cursor).match(/^get\s+(?=[A-Za-z_$])/);
     let isSetter = false;
+    let isGetter = false;
     if (setter) {
       isSetter = true;
       cursor = skipTrivia(source, cursor + setter[0].length);
+    } else if (getter) {
+      isGetter = true;
+      cursor = skipTrivia(source, cursor + getter[0].length);
     }
 
     const nameMatch = source.slice(cursor).match(/^([A-Za-z_$][\w$]*)/);
@@ -310,6 +325,9 @@ export function parseIoMembers(source: string): IoMember[] {
       publicName: publicName || "",
       propertyName: propertyName || "",
       isSetter,
+      isGetter,
+      decoratorStart: decorStart,
+      decoratorEnd,
       start: adjStart,
       end,
       needsNamePrompt: needsNamePrompt || !publicName,
@@ -392,6 +410,42 @@ export interface ThisPropertyUsage {
 
 function lineNumberAt(source: string, index: number): number {
   return (source.slice(0, index).match(/\n/g) || []).length + 1;
+}
+
+/** 1-based line and column for a character offset. */
+export function lineColAt(
+  source: string,
+  index: number
+): { line: number; column: number } {
+  const safe = Math.max(0, Math.min(index, source.length));
+  const lineStart = source.lastIndexOf("\n", safe - 1) + 1;
+  return { line: lineNumberAt(source, safe), column: safe - lineStart + 1 };
+}
+
+/** A `this.prop` usage left in place because it was too complex to delete. */
+export interface ComplexUsageLocation {
+  prop: string;
+  line: number;
+  column: number;
+  snippet: string;
+}
+
+/** Locate complex `this.prop` usages in `source` (exact line/column). */
+export function findComplexUsageLocations(
+  source: string,
+  prop: string
+): ComplexUsageLocation[] {
+  return findThisPropertyUsages(source, prop)
+    .filter((u) => u.kind === "complex")
+    .map((u) => ({
+      prop,
+      ...lineColAt(source, u.start),
+      snippet: u.snippet,
+    }));
+}
+
+export function describeComplexUsage(loc: ComplexUsageLocation): string {
+  return `left complex usage of this.${loc.prop}: ${loc.snippet}`;
 }
 
 function isInStringOrComment(source: string, index: number): boolean {
@@ -596,8 +650,10 @@ function rewriteThisPropertyReferences(
 function removeSafeThisUsages(
   source: string,
   propertyName: string
-): { source: string; removed: number; warnings: string[] } {
+): { source: string; removed: number; warnings: string[]; complexCount: number } {
   const usages = findThisPropertyUsages(source, propertyName);
+  // Complex usages are reported (with exact positions) against the final
+  // source by the caller, so no positional text is produced here.
   const warnings: string[] = [];
   const deletable = usages.filter(
     (u) =>
@@ -605,13 +661,7 @@ function removeSafeThisUsages(
       u.kind === "call-stmt" ||
       u.kind === "member-access"
   );
-  for (const u of usages) {
-    if (u.kind === "complex") {
-      warnings.push(
-        `Line ${u.line}: left complex usage of this.${propertyName}: ${u.snippet}`
-      );
-    }
-  }
+  const complexCount = usages.filter((u) => u.kind === "complex").length;
   // Delete from end to start so offsets stay valid
   const sorted = [...deletable].sort(
     (a, b) => (b.stmtStart ?? b.start) - (a.stmtStart ?? a.start)
@@ -626,7 +676,7 @@ function removeSafeThisUsages(
     removed += 1;
   }
   next = next.replace(/\n{3,}/g, "\n\n");
-  return { source: next, removed, warnings };
+  return { source: next, removed, warnings, complexCount };
 }
 
 export interface IoMemberEditResult {
@@ -635,6 +685,62 @@ export interface IoMemberEditResult {
   /** True when the declaration itself was changed. */
   declarationChanged: boolean;
   usagesChanged: number;
+  /**
+   * "full": declaration (and safe this. statements) removed.
+   * "decorator-only": getter/setter member kept; only the decorator removed.
+   */
+  mode?: "full" | "decorator-only";
+  /** Informational lines (not problems). */
+  notes?: string[];
+  /** Count of `this.prop` usages left because they were too complex to delete. */
+  complexUsages?: number;
+  /** Exact positions (in the returned `source`) of the usages left in place. */
+  complexLocations?: ComplexUsageLocation[];
+  /** 1-based position of the edited member's decorator in the ORIGINAL source. */
+  declLine?: number;
+  declColumn?: number;
+}
+
+function escapeRe(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** True when the member is a getter/setter (or has a get/set pair in source). */
+export function isAccessorMember(source: string, member: IoMember): boolean {
+  if (member.isSetter || member.isGetter) {
+    return true;
+  }
+  if (!member.propertyName) {
+    return false;
+  }
+  return new RegExp(
+    `\\b(?:get|set)\\s+${escapeRe(member.propertyName)}\\s*\\(`
+  ).test(source);
+}
+
+/** Remove just the `@Input(...)`/`@Output(...)` text, keeping the member. */
+function removeDecoratorOnly(source: string, member: IoMember): string {
+  const decStart = member.decoratorStart;
+  const decEnd = member.decoratorEnd;
+  if (decStart == null || decEnd == null) {
+    return source;
+  }
+  const lineStart = source.lastIndexOf("\n", decStart - 1) + 1;
+  let lineEnd = source.indexOf("\n", decEnd);
+  if (lineEnd < 0) {
+    lineEnd = source.length;
+  }
+  const before = source.slice(lineStart, decStart);
+  const after = source.slice(decEnd, lineEnd);
+  if (before.trim() === "" && after.trim() === "") {
+    // Decorator on its own line: drop the whole line.
+    return source.slice(0, lineStart) + source.slice(Math.min(lineEnd + 1, source.length));
+  }
+  let end = decEnd;
+  while (end < source.length && (source[end] === " " || source[end] === "\t")) {
+    end += 1;
+  }
+  return source.slice(0, decStart) + source.slice(end);
 }
 
 /**
@@ -660,10 +766,35 @@ export function removeIoMemberFromSource(
   }
   const exact = matches.filter((m) => m.publicName === publicName);
   const target = (exact.length ? exact : matches)[0];
+  const prop = target.propertyName || propertyName || publicName;
+  const decl = lineColAt(source, target.decoratorStart ?? target.start);
+
+  // Getter/setter members carry real logic and are read internally: drop only
+  // the decorator so the API is removed but the component keeps working.
+  if (isAccessorMember(source, target)) {
+    const stripped = removeDecoratorOnly(source, target);
+    const reads = findThisPropertyUsages(stripped, prop).length;
+    return {
+      source: stripped,
+      warnings: [],
+      declarationChanged: stripped !== source,
+      usagesChanged: 0,
+      mode: "decorator-only",
+      complexUsages: 0,
+      complexLocations: [],
+      declLine: decl.line,
+      declColumn: decl.column,
+      notes: [
+        `'${prop}' is a getter/setter: removed only the @${
+          kind === "input" ? "Input" : "Output"
+        } decorator; kept the accessor(s), backing field and ${reads} internal this.${prop} reference(s).`,
+      ],
+    };
+  }
+
   let next = source.slice(0, target.start) + source.slice(target.end);
   next = next.replace(/\n{3,}/g, "\n\n");
 
-  const prop = target.propertyName || propertyName || publicName;
   const cleaned = removeSafeThisUsages(next, prop);
   const warnings = [...cleaned.warnings];
   if (prop.startsWith("_")) {
@@ -685,7 +816,140 @@ export function removeIoMemberFromSource(
     warnings,
     declarationChanged: true,
     usagesChanged: cleaned.removed,
+    mode: "full",
+    notes: [],
+    complexUsages: cleaned.complexCount,
+    complexLocations: findComplexUsageLocations(cleaned.source, prop),
+    declLine: decl.line,
+    declColumn: decl.column,
   };
+}
+
+export interface IoRemovalJob {
+  kind: IoKind;
+  name: string;
+}
+
+export interface IoRemovalStep {
+  job: IoRemovalJob;
+  status: "removed" | "decorator-only" | "missing" | "error";
+  member?: IoMember;
+  usagesChanged: number;
+  complexUsages: number;
+  warnings: string[];
+  notes: string[];
+  error?: string;
+  /** For status "missing": what the component actually declares. */
+  declaredInputs?: string[];
+  declaredOutputs?: string[];
+  /** Base class name when the class extends something. */
+  extendsName?: string;
+  /** 1-based position of the member's decorator in the ORIGINAL source. */
+  line?: number;
+  column?: number;
+  /** Usages left in place; positions refer to the FINAL planned source. */
+  complexLocations?: ComplexUsageLocation[];
+}
+
+export function extractExtendsName(source: string): string | null {
+  const m = source.match(
+    /class\s+[A-Za-z_$][\w$]*(?:<[^>{]*>)?\s+extends\s+([A-Za-z_$][\w$.]*)/
+  );
+  return m ? m[1] : null;
+}
+
+export function declaredIoNames(source: string, kind: IoKind): string[] {
+  return [
+    ...new Set(
+      parseIoMembers(source)
+        .filter((m) => m.kind === kind && m.publicName)
+        .map((m) => m.publicName)
+    ),
+  ];
+}
+
+/**
+ * Apply a list of removals to `source` in memory (no disk writes) and report
+ * what would happen per job. Used for both dry-run previews and real applies
+ * so the two can never disagree.
+ */
+export function planIoRemovals(
+  source: string,
+  jobs: IoRemovalJob[]
+): { after: string; steps: IoRemovalStep[] } {
+  let current = source;
+  const steps: IoRemovalStep[] = [];
+  const originalMembers = parseIoMembers(source);
+  for (const job of jobs) {
+    const members = parseIoMembers(current);
+    const target =
+      members.find((m) => m.kind === job.kind && m.publicName === job.name) ||
+      members.find((m) => m.publicName === job.name);
+    if (!target) {
+      steps.push({
+        job,
+        status: "missing",
+        usagesChanged: 0,
+        complexUsages: 0,
+        warnings: [],
+        notes: [],
+        declaredInputs: declaredIoNames(current, "input"),
+        declaredOutputs: declaredIoNames(current, "output"),
+        extendsName: extractExtendsName(current) || undefined,
+      });
+      continue;
+    }
+    const result = removeIoMemberFromSource(
+      current,
+      target.kind,
+      target.publicName,
+      target.propertyName
+    );
+    if ("error" in result) {
+      steps.push({
+        job,
+        status: "error",
+        member: target,
+        usagesChanged: 0,
+        complexUsages: 0,
+        warnings: [],
+        notes: [],
+        error: result.error,
+      });
+      continue;
+    }
+    current = result.source;
+    const origin =
+      originalMembers.find(
+        (m) => m.kind === target.kind && m.publicName === target.publicName
+      ) || target;
+    const originPos =
+      origin === target
+        ? { line: result.declLine, column: result.declColumn }
+        : lineColAt(source, origin.decoratorStart ?? origin.start);
+    steps.push({
+      job,
+      status: result.mode === "decorator-only" ? "decorator-only" : "removed",
+      line: originPos.line,
+      column: originPos.column,
+      member: target,
+      usagesChanged: result.usagesChanged,
+      complexUsages: result.complexUsages ?? 0,
+      warnings: result.warnings,
+      notes: result.notes ?? [],
+    });
+  }
+  // Resolve leftover-usage positions against the final text so line/column
+  // are exact even after earlier removals shifted the file.
+  for (const step of steps) {
+    if (step.status === "removed" && step.member) {
+      step.complexLocations = findComplexUsageLocations(
+        current,
+        step.member.propertyName || step.job.name
+      );
+    }
+  }
+  return { after: current, steps };
 }
 
 export function applyIoMemberRemoval(
@@ -816,6 +1080,8 @@ export function renameIoMemberInSource(
     warnings: [],
     declarationChanged: true,
     usagesChanged,
+    declLine: lineColAt(source, member.decoratorStart ?? member.start).line,
+    declColumn: lineColAt(source, member.decoratorStart ?? member.start).column,
   };
 }
 
@@ -848,17 +1114,103 @@ export function applyIoMemberRename(
   }
 }
 
+/** Counters for tests / diagnostics. */
+export const componentLookupStats = { scans: 0 };
+
+/**
+ * Use ripgrep to list .ts files containing the selector text (the selector
+ * string also appears in a same-file `const NAME = 'selector'`). Returns null
+ * when ripgrep is missing or errors so callers can fall back.
+ */
+function narrowTsFilesWithRipgrep(
+  roots: string[],
+  wanted: string,
+  skipDirs: Set<string>
+): string[] | null {
+  const existing = roots
+    .map((r) => path.resolve(r))
+    .filter((r) => fs.existsSync(r));
+  if (!existing.length) {
+    return [];
+  }
+  const args = [
+    "--files-with-matches",
+    "--fixed-strings",
+    "--ignore-case",
+    "--no-ignore",
+    "--hidden",
+    "--no-messages",
+    "--glob",
+    "*.ts",
+    "--glob",
+    "!*.d.ts",
+    "--glob",
+    "!*.spec.ts",
+  ];
+  for (const name of skipDirs) {
+    args.push("--glob", `!**/${name}/**`);
+  }
+  const files: string[] = [];
+  for (const root of existing) {
+    // Run from inside each root so skip-dir globs never match the root's own
+    // ancestors (e.g. a root that lives under /tmp).
+    const isFile = fs.statSync(root).isFile();
+    const cwd = isFile ? path.dirname(root) : root;
+    const target = isFile ? path.basename(root) : ".";
+    const result = spawnSync("rg", [...args, "-e", wanted, "--", target], {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 256 * 1024 * 1024,
+      timeout: 5 * 60 * 1000,
+    });
+    if (result.error || (result.status !== 0 && result.status !== 1)) {
+      return null;
+    }
+    for (const line of (result.stdout || "").split(/\r?\n/)) {
+      const rel = line.trim();
+      if (rel) {
+        files.push(path.resolve(cwd, rel));
+      }
+    }
+  }
+  return [...new Set(files)].sort((a, b) =>
+    a.toLowerCase().localeCompare(b.toLowerCase())
+  );
+}
+
 /** Find @Component files under roots whose selector matches (case-insensitive). */
 export function findComponentsBySelector(
   roots: string[],
   selector: string,
-  skipDirNames: Set<string> = DEFAULT_SKIP
+  skipDirNames: Set<string> = DEFAULT_SKIP,
+  opts: { onProgress?: (message: string) => void } = {}
 ): ParsedComponentFile[] {
   const wanted = selector.replace(/^<|>$/g, "").trim().toLowerCase();
   if (!wanted) {
     return [];
   }
-  const files = listTsFilesUnderRoots(roots, skipDirNames);
+  componentLookupStats.scans += 1;
+  const progress = opts.onProgress || (() => undefined);
+  progress(`Locating defining component for <${wanted}>...`);
+
+  let files = narrowTsFilesWithRipgrep(roots, wanted, skipDirNames);
+  if (files) {
+    progress(`  ripgrep narrowed candidates to ${files.length} file(s).`);
+  } else {
+    const all = listTsFilesUnderRoots(roots, skipDirNames);
+    progress(
+      `  ripgrep unavailable; scanning ${all.length} .ts file(s) for the selector text...`
+    );
+    files = all.filter((file) => {
+      try {
+        return fs.readFileSync(file, "utf8").toLowerCase().includes(wanted);
+      } catch {
+        return false;
+      }
+    });
+    progress(`  ${files.length} candidate file(s) contain the selector text.`);
+  }
+
   const out: ParsedComponentFile[] = [];
   for (const file of files) {
     const parsed = parseComponentFile(file, roots);

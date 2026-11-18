@@ -40,13 +40,60 @@ function enrichGitError(message: string, args: string[]): string {
   return message;
 }
 
+/** Known repo roots (positive results only; negatives are never cached). */
+const knownRepoRoots = new Set<string>();
+
+/** Counters for tests / diagnostics. */
+export const gitTopLevelStats = { spawns: 0, cacheHits: 0, fsResolves: 0 };
+
+export function resetGitTopLevelCache(): void {
+  knownRepoRoots.clear();
+  gitTopLevelStats.spawns = 0;
+  gitTopLevelStats.cacheHits = 0;
+  gitTopLevelStats.fsResolves = 0;
+}
+
+/**
+ * Nearest ancestor that is a known repo root or contains `.git` (dir or file,
+ * so worktrees/submodules work). Pure filesystem work; found roots are cached
+ * so each repository costs at most one probe sequence instead of a
+ * `git rev-parse` process per file.
+ */
+function findRepoRootFromFs(startDir: string): string | null {
+  let cur = path.resolve(startDir);
+  for (;;) {
+    if (knownRepoRoots.has(cur)) {
+      gitTopLevelStats.cacheHits += 1;
+      return cur;
+    }
+    if (fs.existsSync(path.join(cur, ".git"))) {
+      knownRepoRoots.add(cur);
+      gitTopLevelStats.fsResolves += 1;
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return null;
+    }
+    cur = parent;
+  }
+}
+
 export function gitTopLevel(dir: string): string | null {
+  const fromFs = findRepoRootFromFs(dir);
+  if (fromFs) {
+    return fromFs;
+  }
+  // Not found by walking up (e.g. GIT_DIR / unusual layouts): ask git once.
   try {
+    gitTopLevelStats.spawns += 1;
     const result = git(dir, ["rev-parse", "--show-toplevel"], { allowFail: true });
     if (result.status !== 0) {
       return null;
     }
-    return path.resolve(result.stdout.trim());
+    const root = path.resolve(result.stdout.trim());
+    knownRepoRoots.add(root);
+    return root;
   } catch {
     return null;
   }

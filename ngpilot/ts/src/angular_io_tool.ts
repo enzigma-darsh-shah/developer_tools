@@ -40,9 +40,15 @@ import {
   parseRepositoryList,
 } from "./audit_filters";
 import {
-  applyIoMemberRemoval,
-  applyIoMemberRename,
+  describeComplexUsage,
   findComponentsBySelector,
+  IoRemovalStep,
+  ParsedComponentFile,
+  declaredIoNames,
+  extractExtendsName,
+  parseIoMembers,
+  planIoRemovals,
+  renameIoMemberInSource,
 } from "./component_io";
 import {
   printFixIoNamesSummary,
@@ -58,7 +64,6 @@ import {
   saveChangeRun,
   setRunsDir,
 } from "./runs";
-import { recordTsSnapshotsInChangeRun } from "./ts_change_run";
 import { loadUserConfig } from "./user_config";
 
 // ---------------------------------------------------------------------------
@@ -96,6 +101,12 @@ interface ChangeDetail {
   notes: string;
 }
 
+interface PlanWarning {
+  line?: number;
+  column?: number;
+  message: string;
+}
+
 interface FileChangePlan {
   filePath: string;
   repo: string;
@@ -103,6 +114,8 @@ interface FileChangePlan {
   updated: string;
   changeCount: number;
   details: ChangeDetail[];
+  /** Non-fatal findings for this file (shown yellow, ctrl+click when located). */
+  warnings?: PlanWarning[];
 }
 
 interface CommandOptions {
@@ -363,191 +376,241 @@ function parseNameList(values: string[] | undefined | null): string[] {
   return parseComponentSelectorList(values);
 }
 
+/** Locate defining @Component files once per command, printing progress. */
+function lookupDefiningComponents(
+  roots: string[],
+  selector: string
+): ParsedComponentFile[] {
+  const comps = findComponentsBySelector(roots, selector, SKIP_DIR_NAMES, {
+    onProgress: (m) => console.log(dim(m)),
+  });
+  console.log(
+    dim(
+      comps.length
+        ? `  Found ${comps.length} defining component file(s) for <${selector}>.`
+        : `  No defining @Component file found for <${selector}>.`
+    )
+  );
+  return comps;
+}
+
+function missingMemberMessage(args: {
+  name: string;
+  kind: "input" | "output" | "input/output";
+  selector: string;
+  parsed: ParsedComponentFile;
+  step?: IoRemovalStep;
+}): string {
+  const { parsed } = args;
+  const inputs = args.step?.declaredInputs ?? declaredIoNames(parsed.source, "input");
+  const outputs =
+    args.step?.declaredOutputs ?? declaredIoNames(parsed.source, "output");
+  const kindLabel =
+    args.kind === "input"
+      ? "@Input"
+      : args.kind === "output"
+        ? "@Output"
+        : "@Input/@Output";
+  const fmt = (label: string, names: string[]): string =>
+    `${label}: ${names.length ? names.join(", ") : "(none)"}`;
+  const declared =
+    args.kind === "input"
+      ? fmt("Declared inputs", inputs)
+      : args.kind === "output"
+        ? fmt("Declared outputs", outputs)
+        : `${fmt("Declared inputs", inputs)}; ${fmt("Declared outputs", outputs)}`;
+  const base = args.step?.extendsName ?? extractExtendsName(parsed.source);
+  const hint = base
+    ? ` Class extends ${base}, so it may be inherited — edit that base class instead.`
+    : "";
+  return (
+    `${parsed.filePath}: ${kindLabel} '${args.name}' is not declared on ` +
+    `<${args.selector}> (${parsed.className}). ${declared}.${hint}`
+  );
+}
+
 /**
- * Best-effort update defining component .ts files for rename/remove, and fold
- * those snapshots into the change-run so `commit` includes them.
+ * Plan the defining-component TypeScript edits for rename/remove entirely in
+ * memory, as `FileChangePlan`s with ctrl+click line/column details, so they
+ * flow through the same Repositories/Files/impact/change-run pipeline as the
+ * HTML edits (dry-run and apply behave identically).
  */
-function applyDefiningComponentTsEdits(args: {
+function planDefiningComponentTsEdits(args: {
   command: "rename" | "remove";
   selector: string;
   roots: string[];
+  components: ParsedComponentFile[];
   renameMap?: Record<string, string>;
   inputs?: string[];
   outputs?: string[];
-  existingHash?: string;
-}): { runHash?: string; tsFiles: string[]; warnings: string[] } {
-  const components = findComponentsBySelector(
-    args.roots,
-    args.selector,
-    SKIP_DIR_NAMES
-  );
-  if (!components.length) {
-    console.log(
-      yellow(
-        `Warning: no defining @Component .ts found for <${args.selector}> under roots — TypeScript not updated.`
-      )
+}): { plans: FileChangePlan[]; generalWarnings: string[] } {
+  const plans: FileChangePlan[] = [];
+  const generalWarnings: string[] = [];
+  if (!args.components.length) {
+    generalWarnings.push(
+      `no defining @Component .ts found for <${args.selector}> under roots — TypeScript not updated.`
     );
-    return { runHash: args.existingHash, tsFiles: [], warnings: [] };
+    return { plans, generalWarnings };
   }
 
-  const snapshots: Array<{ filePath: string; before: string; after: string }> =
-    [];
-  const warnings: string[] = [];
-  const tsFiles: string[] = [];
+  for (const parsed of args.components) {
+    let before: string;
+    try {
+      before = fs.readFileSync(parsed.filePath, "utf8");
+    } catch (err) {
+      generalWarnings.push(`${parsed.filePath}: could not read file: ${String(err)}`);
+      continue;
+    }
+    let current = before;
+    const details: ChangeDetail[] = [];
+    const warnings: PlanWarning[] = [];
 
-  const renameEntries = Object.entries(args.renameMap || {});
-  const removeInputs = args.inputs || [];
-  const removeOutputs = args.outputs || [];
-
-  for (const parsed of components) {
     if (args.command === "rename") {
-      for (const [from, to] of renameEntries) {
-        const member = parsed.members.find((m) => m.publicName === from);
+      for (const [from, to] of Object.entries(args.renameMap || {})) {
+        const member = parseIoMembers(current).find(
+          (m) => m.publicName === from
+        );
         if (!member) {
+          generalWarnings.push(
+            missingMemberMessage({
+              name: from,
+              kind: "input/output",
+              selector: args.selector,
+              parsed,
+            })
+          );
           continue;
         }
         const newPropertyName =
           member.propertyName === member.publicName ? to : member.propertyName;
-        const result = applyIoMemberRename(parsed.filePath, {
+        const result = renameIoMemberInSource(current, {
           kind: member.kind,
           publicName: member.publicName,
           propertyName: member.propertyName,
           newPublicName: to,
           newPropertyName,
         });
-        if (!result.ok) {
-          warnings.push(
+        if ("error" in result) {
+          generalWarnings.push(
             `${parsed.filePath}: rename ${from}→${to} failed: ${result.error}`
           );
           continue;
         }
         for (const w of result.warnings) {
-          warnings.push(`${parsed.filePath}: ${w}`);
+          warnings.push({ message: w });
         }
-        if (result.before !== result.after) {
-          const existing = snapshots.find(
-            (s) =>
-              path.resolve(s.filePath).toLowerCase() ===
-              path.resolve(parsed.filePath).toLowerCase()
-          );
-          if (existing) {
-            existing.after = result.after;
-          } else {
-            snapshots.push({
-              filePath: parsed.filePath,
-              before: result.before,
-              after: result.after,
-            });
-            tsFiles.push(parsed.filePath);
-          }
-          // Refresh members for subsequent renames in same file
-          parsed.members = parsed.members.map((m) =>
-            m.publicName === from
-              ? { ...m, publicName: to, propertyName: newPropertyName }
-              : m
-          );
+        if (result.source !== current) {
+          const decor = member.kind === "input" ? "Input" : "Output";
+          details.push({
+            line: result.declLine ?? 1,
+            column: result.declColumn ?? 1,
+            message: `rename @${decor} '${from}' → '${to}' (+${result.usagesChanged} this. reference(s) updated)`,
+            attributeAffected: from,
+            notes: `Renamed @${decor} ${from} to ${to} in component TypeScript`,
+          });
+          current = result.source;
         }
       }
     } else {
-      const jobs: Array<{ kind: "input" | "output"; name: string }> = [
-        ...removeInputs.map((name) => ({ kind: "input" as const, name })),
-        ...removeOutputs.map((name) => ({ kind: "output" as const, name })),
+      const jobs = [
+        ...(args.inputs || []).map((name) => ({ kind: "input" as const, name })),
+        ...(args.outputs || []).map((name) => ({ kind: "output" as const, name })),
       ];
-      // Re-read file between removals so offsets stay valid
-      for (const job of jobs) {
-        const member = parsed.members.find(
-          (m) => m.kind === job.kind && m.publicName === job.name
-        );
-        if (!member) {
-          // Try either kind if user put name only in one list
-          const any = parsed.members.find((m) => m.publicName === job.name);
-          if (!any) {
-            continue;
-          }
-        }
-        const target =
-          parsed.members.find(
-            (m) => m.kind === job.kind && m.publicName === job.name
-          ) || parsed.members.find((m) => m.publicName === job.name);
-        if (!target) {
-          continue;
-        }
-        const result = applyIoMemberRemoval(
-          parsed.filePath,
-          target.kind,
-          target.publicName,
-          target.propertyName
-        );
-        if (!result.ok) {
-          warnings.push(
-            `${parsed.filePath}: remove ${job.name} failed: ${result.error}`
+      const plan = planIoRemovals(before, jobs);
+      for (const step of plan.steps) {
+        const label = `@${step.job.kind === "input" ? "Input" : "Output"} '${step.job.name}'`;
+        if (step.status === "missing") {
+          generalWarnings.push(
+            missingMemberMessage({
+              name: step.job.name,
+              kind: step.job.kind,
+              selector: args.selector,
+              parsed,
+              step,
+            })
           );
           continue;
         }
-        for (const w of result.warnings) {
-          warnings.push(`${parsed.filePath}: ${w}`);
-        }
-        if (result.before !== result.after) {
-          // Merge multiple edits to same file into one before/after chain
-          const existing = snapshots.find(
-            (s) =>
-              path.resolve(s.filePath).toLowerCase() ===
-              path.resolve(parsed.filePath).toLowerCase()
+        if (step.status === "error") {
+          generalWarnings.push(
+            `${parsed.filePath}: remove ${step.job.name} failed: ${step.error}`
           );
-          if (existing) {
-            existing.after = result.after;
-          } else {
-            snapshots.push({
-              filePath: parsed.filePath,
-              before: result.before,
-              after: result.after,
-            });
-            tsFiles.push(parsed.filePath);
-          }
-          parsed.members = parsed.members.filter(
-            (m) =>
-              !(
-                m.kind === target.kind &&
-                m.publicName === target.publicName &&
-                m.propertyName === target.propertyName
-              )
-          );
+          continue;
         }
+        for (const w of step.warnings) {
+          warnings.push({ message: w });
+        }
+        for (const loc of step.complexLocations || []) {
+          warnings.push({
+            line: loc.line,
+            column: loc.column,
+            message: describeComplexUsage(loc),
+          });
+        }
+        details.push({
+          line: step.line ?? 1,
+          column: step.column ?? 1,
+          message:
+            step.status === "decorator-only"
+              ? `remove only the ${label} decorator (getter/setter kept with its backing field and internal reads)`
+              : `remove ${label} (+${step.usagesChanged} safe this. statement(s), ${step.complexUsages} complex usage(s) left)`,
+          attributeAffected: step.job.name,
+          notes: `Removed ${label} from component TypeScript`,
+        });
+      }
+      current = plan.after;
+    }
+
+    if (current !== before) {
+      plans.push({
+        filePath: parsed.filePath,
+        repo: repoLabelFor(parsed.filePath, args.roots),
+        original: before,
+        updated: current,
+        changeCount: details.length,
+        details,
+        warnings,
+      });
+    } else {
+      for (const w of warnings) {
+        generalWarnings.push(formatPlanWarning(parsed.filePath, w));
       }
     }
   }
+  return { plans, generalWarnings };
+}
 
-  for (const w of warnings) {
+function formatPlanWarning(filePath: string, w: PlanWarning): string {
+  const where = w.line
+    ? formatClickablePath(filePath, w.line, w.column ?? 1)
+    : path.resolve(filePath);
+  return `${where}  ${w.message}`;
+}
+
+/** Summarise a TS plan for the remove-unused / fix-io-names callers. */
+function tsOutcome(
+  tsPlan: { plans: FileChangePlan[]; generalWarnings: string[] },
+  attempted: boolean
+): { tsChanged: boolean; tsError?: string; tsWarningCount: number } {
+  const located = tsPlan.plans.reduce(
+    (sum, p) => sum + (p.warnings?.length || 0),
+    0
+  );
+  return {
+    tsChanged: tsPlan.plans.length > 0,
+    tsError:
+      attempted && !tsPlan.plans.length && tsPlan.generalWarnings.length
+        ? tsPlan.generalWarnings.join("; ")
+        : undefined,
+    tsWarningCount: located + tsPlan.generalWarnings.length,
+  };
+}
+
+/** Print location-less TS warnings (missing member, no component, ...). */
+function printTsGeneralWarnings(warnings: string[] | undefined): void {
+  for (const w of warnings || []) {
     console.log(yellow(`  Warning: ${w}`));
   }
-  if (tsFiles.length) {
-    console.log(
-      green(
-        `Updated ${tsFiles.length} defining component TypeScript file(s).`
-      )
-    );
-    for (const f of [...new Set(tsFiles)]) {
-      console.log(dim(`  ${f}`));
-    }
-  }
-
-  const runHash = recordTsSnapshotsInChangeRun(snapshots, {
-    existingHash: args.existingHash,
-    command: args.command,
-    selector: args.selector,
-    roots: args.roots,
-    inputs:
-      args.command === "rename"
-        ? Object.keys(args.renameMap || {})
-        : args.inputs || [],
-    outputs:
-      args.command === "rename"
-        ? Object.keys(args.renameMap || {})
-        : args.outputs || [],
-    renameMap: args.renameMap,
-  });
-
-  return { runHash, tsFiles: [...new Set(tsFiles)], warnings };
 }
 
 function parseRenameMap(values: string[] | undefined | null): Record<string, string> {
@@ -1404,10 +1467,13 @@ async function applyPlans(
     renameMap?: Record<string, string>;
     impactLog?: string;
     interactive?: boolean;
+    /** Location-less TS warnings, printed right after the Files section. */
+    tsWarnings?: string[];
   }
 ): Promise<{ repos: string[]; files: string[]; runHash?: string }> {
   if (plans.length === 0) {
     console.log(yellow("No matching bindings found — nothing to change."));
+    printTsGeneralWarnings(runMeta?.tsWarnings);
     return { repos: [], files: [] };
   }
   if (!apply) {
@@ -1449,7 +1515,11 @@ async function applyPlans(
       const link = formatClickablePath(plan.filePath, detail.line, detail.column);
       console.log(`      - ${link}  ${dim(detail.message)}`);
     }
+    for (const w of plan.warnings || []) {
+      console.log(yellow(`      ! ${formatPlanWarning(plan.filePath, w)}`));
+    }
   }
+  printTsGeneralWarnings(runMeta?.tsWarnings);
 
   let runHash: string | undefined;
   if (apply) {
@@ -2694,10 +2764,21 @@ async function executeRemoveUnused(
         inputs,
         outputs,
         impactLog,
+        component,
       }) => {
         const usages = collectUsages(selector, searchRoots, inputs, outputs);
         const plans = planRemovals(usages, inputs, outputs);
-        const result = await applyPlans(plans, true, {
+        const tsPlan = component
+          ? planDefiningComponentTsEdits({
+              command: "remove",
+              selector,
+              roots: searchRoots,
+              components: [component],
+              inputs,
+              outputs,
+            })
+          : { plans: [] as FileChangePlan[], generalWarnings: [] as string[] };
+        const result = await applyPlans([...plans, ...tsPlan.plans], true, {
           command: "remove",
           selector,
           roots: searchRoots,
@@ -2705,11 +2786,13 @@ async function executeRemoveUnused(
           outputs,
           impactLog: impactLog || opts.impactLog,
           interactive: true,
+          tsWarnings: tsPlan.generalWarnings,
         });
         return {
           repos: result.repos,
           files: result.files,
           runHash: result.runHash,
+          ...tsOutcome(tsPlan, Boolean(component)),
         };
       },
       promptText: (message, promptOpts) =>
@@ -2781,6 +2864,7 @@ async function executeFixIoNames(
         roots: searchRoots,
         renameMap,
         impactLog,
+        component,
       }) => {
         const keys = Object.keys(renameMap);
         let usages = collectUsages(selector, searchRoots, keys, keys);
@@ -2791,10 +2875,21 @@ async function executeFixIoNames(
         }
         usages = usages.filter((u) => u.bindings.length);
         const plans = planRenames(usages, renameMap);
-        if (!plans.length) {
-          return { repos: [], files: [] };
+        const tsPlan = component
+          ? planDefiningComponentTsEdits({
+              command: "rename",
+              selector,
+              roots: searchRoots,
+              components: [component],
+              renameMap,
+            })
+          : { plans: [] as FileChangePlan[], generalWarnings: [] as string[] };
+        const allPlans = [...plans, ...tsPlan.plans];
+        if (!allPlans.length) {
+          printTsGeneralWarnings(tsPlan.generalWarnings);
+          return { repos: [], files: [], ...tsOutcome(tsPlan, Boolean(component)) };
         }
-        const result = await applyPlans(plans, true, {
+        const result = await applyPlans(allPlans, true, {
           command: "rename",
           selector,
           roots: searchRoots,
@@ -2803,11 +2898,13 @@ async function executeFixIoNames(
           renameMap,
           impactLog: impactLog || opts.impactLog,
           interactive: true,
+          tsWarnings: tsPlan.generalWarnings,
         });
         return {
           repos: result.repos,
           files: result.files,
           runHash: result.runHash,
+          ...tsOutcome(tsPlan, Boolean(component)),
         };
       },
       promptText: (message, promptOpts) =>
@@ -2958,36 +3055,20 @@ async function runCommand(opts: CommandOptions): Promise<void> {
       impactLog: opts.impactLog,
       interactive: Boolean(opts.interactive),
     };
-    const result = await applyPlans(plans, Boolean(opts.apply), runMeta);
+    const definingComponents = lookupDefiningComponents(roots, selector);
+    const tsPlan = planDefiningComponentTsEdits({
+      command: "rename",
+      selector,
+      roots,
+      components: definingComponents,
+      renameMap,
+    });
+    const allPlans = [...plans, ...tsPlan.plans];
+    const planMeta = { ...runMeta, tsWarnings: tsPlan.generalWarnings };
+    const result = await applyPlans(allPlans, Boolean(opts.apply), planMeta);
     summaryRepos = result.repos;
     summaryFiles = result.files;
     runHash = result.runHash;
-
-    if (opts.apply) {
-      const tsEdit = applyDefiningComponentTsEdits({
-        command: "rename",
-        selector,
-        roots,
-        renameMap,
-        existingHash: runHash,
-      });
-      runHash = tsEdit.runHash || runHash;
-      summaryFiles = [...new Set([...summaryFiles, ...tsEdit.tsFiles])];
-      for (const repo of tsEdit.tsFiles.map((f) => repoLabelFor(f, roots))) {
-        if (!summaryRepos.includes(repo)) {
-          summaryRepos.push(repo);
-        }
-      }
-    } else {
-      const comps = findComponentsBySelector(roots, selector, SKIP_DIR_NAMES);
-      if (comps.length) {
-        console.log(
-          dim(
-            `Dry run: would also update ${comps.length} defining .ts file(s) (declaration + this. references).`
-          )
-        );
-      }
-    }
 
     const logPath = resolveLogPath(opts);
     writeRunLog(
@@ -3009,13 +3090,16 @@ async function runCommand(opts: CommandOptions): Promise<void> {
           keys.map((k) => `${k} → ${renameMap[k]}`).join(", ")
       );
       console.log(bold(`Selector: <${selector}>\n`));
-      const applied = await applyPlans(plans2, true, runMeta);
-      applyDefiningComponentTsEdits({
+      const tsPlan2 = planDefiningComponentTsEdits({
         command: "rename",
         selector,
         roots,
+        components: definingComponents,
         renameMap,
-        existingHash: applied.runHash,
+      });
+      await applyPlans([...plans2, ...tsPlan2.plans], true, {
+        ...runMeta,
+        tsWarnings: tsPlan2.generalWarnings,
       });
     });
     return;
@@ -3070,49 +3154,30 @@ async function runCommand(opts: CommandOptions): Promise<void> {
       impactLog: opts.impactLog,
       interactive: Boolean(opts.interactive),
     };
-    const result = await applyPlans(plans, Boolean(opts.apply), runMeta);
+    const definingComponents = lookupDefiningComponents(roots, selector);
+    const tsPlan = planDefiningComponentTsEdits({
+      command: "remove",
+      selector,
+      roots,
+      components: definingComponents,
+      inputs: inputNames,
+      outputs: outputNames,
+    });
+    const result = await applyPlans(
+      [...plans, ...tsPlan.plans],
+      Boolean(opts.apply),
+      { ...runMeta, tsWarnings: tsPlan.generalWarnings }
+    );
     summaryRepos = result.repos;
     summaryFiles = result.files;
     runHash = result.runHash;
 
-    if (opts.apply) {
-      const tsEdit = applyDefiningComponentTsEdits({
-        command: "remove",
-        selector,
-        roots,
-        inputs: inputNames,
-        outputs: outputNames,
-        existingHash: runHash,
-      });
-      runHash = tsEdit.runHash || runHash;
-      summaryFiles = [...new Set([...summaryFiles, ...tsEdit.tsFiles])];
-      for (const repo of tsEdit.tsFiles.map((f) => repoLabelFor(f, roots))) {
-        if (!summaryRepos.includes(repo)) {
-          summaryRepos.push(repo);
-        }
-      }
-    } else {
-      const comps = findComponentsBySelector(roots, selector, SKIP_DIR_NAMES);
-      if (comps.length) {
-        console.log(
-          dim(
-            `Dry run: would also update ${comps.length} defining .ts file(s) (declaration + safe this. statements).`
-          )
-        );
-      }
-    }
-
     await offerApplyAfterDryRun(opts, async () => {
       console.log(bold("Remove plan: ") + targets.join("; "));
       console.log(bold(`Selector: <${selector}>\n`));
-      const applied = await applyPlans(plans, true, runMeta);
-      applyDefiningComponentTsEdits({
-        command: "remove",
-        selector,
-        roots,
-        inputs: inputNames,
-        outputs: outputNames,
-        existingHash: applied.runHash,
+      await applyPlans([...plans, ...tsPlan.plans], true, {
+        ...runMeta,
+        tsWarnings: tsPlan.generalWarnings,
       });
     });
   }
