@@ -211,9 +211,10 @@ function commitOneRepo(
         ["rev-parse", "--verify", remoteRef],
         { allowFail: true }
       );
+      // `-b` (not `-B`): fails instead of resetting if the branch already exists.
       git(repoRoot, [
         "checkout",
-        "-B",
+        "-b",
         opts.branchName,
         remoteExists.status === 0 ? remoteRef : baseRef,
       ]);
@@ -296,7 +297,10 @@ function commitOneRepo(
     };
   } finally {
     try {
-      git(repoRoot, ["checkout", "-f", previousBranch], { allowFail: true });
+      // Without `-f`, leftover tool edits would block the switch back. Discard
+      // only the tool-touched paths (any user work was stashed above).
+      restorePathsToHead(repoRoot, relativePaths);
+      git(repoRoot, ["checkout", previousBranch], { allowFail: true });
     } catch {
       /* ignore */
     }

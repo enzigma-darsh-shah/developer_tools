@@ -584,7 +584,8 @@ function formatPlanWarning(filePath: string, w: PlanWarning): string {
   const where = w.line
     ? formatClickablePath(filePath, w.line, w.column ?? 1)
     : path.resolve(filePath);
-  return `${where}  ${w.message}`;
+  // Collapse newlines/indentation in code snippets so each warning stays on one line.
+  return `${where}  ${w.message.replace(/\s+/g, " ").trim()}`;
 }
 
 /** Summarise a TS plan for the remove-unused / fix-io-names callers. */
@@ -1516,7 +1517,9 @@ async function applyPlans(
       console.log(`      - ${link}  ${dim(detail.message)}`);
     }
     for (const w of plan.warnings || []) {
-      console.log(yellow(`      ! ${formatPlanWarning(plan.filePath, w)}`));
+      console.log(
+        `      ${yellow(bold("Warning:"))} ${yellow(formatPlanWarning(plan.filePath, w))}`
+      );
     }
   }
   printTsGeneralWarnings(runMeta?.tsWarnings);
